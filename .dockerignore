@@ -1,0 +1,10 @@
+node_modules
+client/dist
+.git
+.env
+.DS_Store
+android
+ios
+assets
+.claude
+*.md

@@ -4,7 +4,8 @@ import Anthropic from '@anthropic-ai/sdk'
 const app = express()
 app.use(express.json({ limit: '1mb' }))
 
-const PORT = process.env.API_PORT || 8787
+// Hosts (Render, Fly, Railway) inject PORT; API_PORT stays for local dev.
+const PORT = process.env.PORT || process.env.API_PORT || 8787
 
 // --- Models -------------------------------------------------------------
 // Haiku 4.5 ($1/$5 per million tokens) keeps every call well under 1¢.
@@ -127,8 +128,29 @@ const organizeSchema = {
     },
     priority: { type: 'string', enum: ['low', 'medium', 'high'] },
     isTrip: { type: 'boolean', description: 'True if this is about planning a trip or travel' },
+    recurrence: {
+      type: ['object', 'null'],
+      description:
+        'Set only when the text describes something repeating ("every Tuesday", "daily", "monthly"). Null otherwise.',
+      properties: {
+        freq: { type: 'string', enum: ['daily', 'weekly', 'monthly'] },
+        interval: { type: 'integer', description: '1 for "every week", 2 for "every other week"' },
+        weekdays: {
+          // No minimum/maximum here — the structured-output API rejects those
+          // on integers. normalizeRecurrence clamps the range instead.
+          type: 'array',
+          items: { type: 'integer' },
+          description:
+            'For weekly: which days, 0=Sunday through 6=Saturday. One entry for ' +
+            '"every Tuesday" ([2]); several for "every weekday" ([1,2,3,4,5]) or ' +
+            '"every weekend" ([0,6]). Empty array if the text does not say.',
+        },
+      },
+      required: ['freq', 'interval', 'weekdays'],
+      additionalProperties: false,
+    },
   },
-  required: ['title', 'type', 'category', 'emoji', 'dueDate', 'priority', 'isTrip'],
+  required: ['title', 'type', 'category', 'emoji', 'dueDate', 'priority', 'isTrip', 'recurrence'],
   additionalProperties: false,
 }
 
@@ -232,7 +254,55 @@ function heuristicOrganize(text) {
     dueDate: null,
     priority: /\b(urgent|asap|important|must)\b/i.test(lower) ? 'high' : 'medium',
     isTrip: category === 'Travel',
+    recurrence: heuristicRecurrence(lower),
   }
+}
+
+/**
+ * The model reliably identifies the weekday but its date arithmetic for the
+ * first occurrence is not trustworthy — it returned Wed 2026-08-05 for
+ * "every tuesday" while also reporting weekday 2. So for weekly recurrences we
+ * compute the first matching date ourselves and keep only the model's time.
+ */
+function normalizeRecurrence(result, now) {
+  const rec = result?.recurrence
+  if (!rec?.freq) return result
+  const today = (String(now || '').match(/\d{4}-\d{2}-\d{2}/) || [])[0]
+  if (!today) return result
+
+  const days = Array.isArray(rec.weekdays)
+    ? [...new Set(rec.weekdays)].filter((n) => Number.isInteger(n) && n >= 0 && n <= 6).sort((a, b) => a - b)
+    : []
+
+  if (rec.freq === 'weekly' && days.length > 0) {
+    const time = result.dueDate && result.dueDate.length > 10 ? result.dueDate.slice(10) : ''
+    const d = new Date(today + 'T00:00')
+    // Smallest forward offset that lands on any selected day (0 = today).
+    const offset = Math.min(...days.map((wd) => (wd - d.getDay() + 7) % 7))
+    d.setDate(d.getDate() + offset)
+    const p = (n) => String(n).padStart(2, '0')
+    result.dueDate = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}${time}`
+    result.recurrence = { ...rec, weekdays: days }
+  } else if (!result.dueDate) {
+    // A recurring item with no start date can never be expanded.
+    result.dueDate = today
+  }
+  return result
+}
+
+/** Keeps the no-API-key path returning the same shape as the AI path. */
+function heuristicRecurrence(lower) {
+  if (/\bevery ?day\b|\bdaily\b/.test(lower)) return { freq: 'daily', interval: 1, weekdays: [] }
+  if (/\bevery month\b|\bmonthly\b/.test(lower)) return { freq: 'monthly', interval: 1, weekdays: [] }
+  if (/\bevery weekday\b|\bweekdays\b/.test(lower)) return { freq: 'weekly', interval: 1, weekdays: [1, 2, 3, 4, 5] }
+  if (/\bevery weekend\b|\bweekends\b/.test(lower)) return { freq: 'weekly', interval: 1, weekdays: [0, 6] }
+  const names = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday']
+  const hits = names.map((n, i) => (lower.includes(n) ? i : -1)).filter((i) => i >= 0)
+  if (/every (?:other )?(sun|mon|tues|wednes|thurs|fri|satur)day/.test(lower) && hits.length) {
+    return { freq: 'weekly', interval: /every other/.test(lower) ? 2 : 1, weekdays: hits }
+  }
+  if (/\bevery week\b|\bweekly\b/.test(lower)) return { freq: 'weekly', interval: 1, weekdays: [] }
+  return null
 }
 
 // ---------- Routes ----------
@@ -249,23 +319,25 @@ app.get('/api/health', (_req, res) => {
 app.post('/api/organize', async (req, res) => {
   const { text, now } = req.body
   if (!text?.trim()) return res.status(400).json({ error: 'text required' })
-  if (!client) return res.json({ ...heuristicOrganize(text), ai: false })
+  if (!client) return res.json({ ...normalizeRecurrence(heuristicOrganize(text), now), ai: false })
   try {
     const result = await askJson({
       system:
         'You organize a personal todo app. Given raw text the user typed or spoke, classify it. ' +
         `Current local datetime: ${now}. Resolve relative dates ("tomorrow", "friday 3pm") to concrete dates. ` +
-        'Keep the title short and natural. Pick the single best category.',
+        'Keep the title short and natural. Pick the single best category. ' +
+        'If the text describes something repeating, set recurrence and make dueDate the FIRST occurrence ' +
+        'on or after the current date. Otherwise leave recurrence null.',
       user: text,
       schema: organizeSchema,
       maxTokens: 600,
       model: MODEL_FAST,
       label: 'organize',
     })
-    res.json({ ...result, ai: true })
+    res.json({ ...normalizeRecurrence(result, now), ai: true })
   } catch (err) {
     console.error('organize failed:', err.message)
-    res.json({ ...heuristicOrganize(text), ai: false })
+    res.json({ ...normalizeRecurrence(heuristicOrganize(text), now), ai: false })
   }
 })
 
@@ -389,6 +461,24 @@ app.post('/api/suggest', async (req, res) => {
     res.json({ suggestions: [], ai: false })
   }
 })
+
+// In production the built web app is served from the same origin, so one
+// deploy covers both the API and browser access. Skipped in dev, where Vite
+// serves the client on :5173 with hot reload.
+const WEB_DIR = process.env.SERVE_WEB_DIR
+if (WEB_DIR) {
+  const { existsSync } = await import('node:fs')
+  const { join, resolve } = await import('node:path')
+  const dir = resolve(WEB_DIR)
+  if (existsSync(dir)) {
+    app.use(express.static(dir))
+    // SPA fallback, but never swallow unmatched /api routes.
+    app.get(/^(?!\/api\/).*/, (_req, res) => res.sendFile(join(dir, 'index.html')))
+    console.log(`  serving web UI from ${dir}`)
+  } else {
+    console.warn(`  SERVE_WEB_DIR set but ${dir} does not exist — API only`)
+  }
+}
 
 app.listen(PORT, () => {
   console.log(`Torganize server on :${PORT}`)

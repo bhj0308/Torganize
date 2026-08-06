@@ -1,0 +1,22 @@
+# Render blueprint — deploy with: render.com → New → Blueprint → point at this repo.
+# Uses the native Node runtime (no Docker needed).
+services:
+  - type: web
+    name: torganize
+    runtime: node
+    plan: free
+    buildCommand: npm ci && npm run build
+    startCommand: node server/index.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      # Serve the built client from the same origin as the API.
+      - key: SERVE_WEB_DIR
+        value: ./client/dist
+      # Set this in the Render dashboard — never commit the key.
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      # Capacitor's Android origin, so the native app passes CORS.
+      - key: ALLOWED_ORIGINS
+        value: https://localhost,capacitor://localhost

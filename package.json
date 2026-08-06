@@ -8,6 +8,8 @@
     "dev:server": "node --env-file-if-exists=.env server/index.js",
     "dev:client": "vite client --port 5173 --host",
     "build": "vite build client",
+    "test": "node --test client/src/*.test.js",
+    "test:api": "node --test --test-timeout=120000 server/api.test.js",
     "cap:sync": "vite build client && cap sync",
     "cap:ios": "vite build client && cap sync ios && cap open ios",
     "cap:android": "vite build client && cap sync android && cap open android",

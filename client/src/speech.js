@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { SpeechRecognition as NativeSpeech } from '@capgo/capacitor-speech-recognition'
 import { isNative } from './native.js'
+import { createPhaseMachine } from './lib.js'
 
 const WebSpeech =
   typeof window !== 'undefined' &&
@@ -20,7 +21,10 @@ export function useSpeech({ onFinal }) {
   const [error, setError] = useState('')
   const [supported, setSupported] = useState(isNative ? true : Boolean(WebSpeech))
   const webRecRef = useRef(null)
-  const startingRef = useRef(false)
+  // Kept in a ref rather than state: `listening` lags a render behind, and the
+  // mic gesture needs the current phase synchronously.
+  const machineRef = useRef(null)
+  if (!machineRef.current) machineRef.current = createPhaseMachine()
   const onFinalRef = useRef(onFinal)
   onFinalRef.current = onFinal
 
@@ -49,8 +53,9 @@ export function useSpeech({ onFinal }) {
       setInterim(interimText)
       if (finalText.trim()) onFinalRef.current(finalText.trim())
     }
-    rec.onend = () => { setListening(false); setInterim('') }
+    rec.onend = () => { machineRef.current.reset(); setListening(false); setInterim('') }
     rec.onerror = (e) => {
+      machineRef.current.reset()
       setListening(false)
       setInterim('')
       setError(
@@ -73,20 +78,27 @@ export function useSpeech({ onFinal }) {
       if (matches?.[0]) setInterim(matches[0])
     }).then((s) => subs.push(s))
     NativeSpeech.addListener('listeningState', ({ status }) => {
-      if (status === 'stopped') setListening(false)
+      if (status === 'stopped') {
+        machineRef.current.reset()
+        setListening(false)
+      }
     }).then((s) => subs.push(s))
-    // Without this a native error leaves the UI stuck on "Listening…"
+    // Without this a native error leaves the UI stuck on "Listening…".
+    // Surface the plugin's error code too — it's what makes a failure diagnosable.
     NativeSpeech.addListener('error', (e) => {
+      machineRef.current.reset()
       setListening(false)
       setInterim('')
-      setError(e?.message || 'Voice input failed')
+      const code = e?.code ? ` [${e.code}]` : ''
+      setError((e?.message || 'Voice input failed') + code)
     }).then((s) => subs.push(s))
     return () => subs.forEach((s) => s?.remove())
   }, [])
 
   const start = useCallback(async () => {
-    if (listening || startingRef.current) return
-    startingRef.current = true
+    const m = machineRef.current
+    if (!m.canStart()) return
+    m.beginStart()
     setError('')
 
     if (isNative) {
@@ -102,6 +114,10 @@ export function useSpeech({ onFinal }) {
           setError('Microphone access denied — enable it in Settings')
           return
         }
+        // The button may already have been released while we awaited the
+        // permission round-trip. Starting now would leave a live session that
+        // the earlier stop() never reached.
+        if (!m.confirmListening()) return
 
         setListening(true)
         const { matches } = await NativeSpeech.start({
@@ -117,26 +133,35 @@ export function useSpeech({ onFinal }) {
       } catch (e) {
         setListening(false)
         setInterim('')
-        setError(e?.message || 'Voice input failed')
+        setError(e?.message || String(e) || 'Voice input failed')
       } finally {
-        startingRef.current = false
+        m.reset()
       }
       return
     }
 
     // web
+    if (!webRecRef.current) {
+      m.reset()
+      setError('Voice input unavailable')
+      return
+    }
     try {
+      if (!m.confirmListening()) return
       setListening(true)
-      webRecRef.current?.start()
+      webRecRef.current.start()
     } catch {
+      m.reset()
       setListening(false)
       setError('Voice input unavailable')
-    } finally {
-      startingRef.current = false
     }
-  }, [listening])
+  }, [])
 
   const stop = useCallback(() => {
+    // Still awaiting permission: record the intent rather than calling the
+    // plugin, since stopping a session that hasn't begun throws.
+    const decision = machineRef.current.requestStop()
+    if (decision !== 'stop') return
     if (isNative) {
       NativeSpeech.stop().catch(() => {})
       setListening(false)

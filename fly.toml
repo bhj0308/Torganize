@@ -1,0 +1,33 @@
+# Fly.io config. Deploy with:
+#   fly launch --no-deploy   (creates the app, keeps this file)
+#   fly secrets set ANTHROPIC_API_KEY=sk-ant-...
+#   fly deploy
+app = "torganize"
+primary_region = "yyz"  # Toronto — change to your nearest region
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  NODE_ENV = "production"
+  PORT = "8787"
+  SERVE_WEB_DIR = "./client/dist"
+  ALLOWED_ORIGINS = "https://localhost,capacitor://localhost"
+
+[http_service]
+  internal_port = 8787
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "10s"
+    method = "GET"
+    path = "/api/health"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

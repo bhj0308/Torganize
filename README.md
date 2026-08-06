@@ -2,6 +2,15 @@
 
 AI-powered todo organizer. Type or speak anything — Claude sorts it into categories, resolves dates, plans out tasks, advises trips, and predicts what you'll need next.
 
+## Known limitations
+
+- **Voice on Android** is unverified on-device. The start/stop race and pointer
+  capture bugs are fixed and unit tested, but nobody has held the mic on real
+  hardware since.
+- **Recurrence** covers `daily | weekly | monthly`, with weekly supporting any
+  set of weekdays (`every weekday`, `every weekend`, `Mon + Wed`). Not modelled:
+  end dates, "last Friday of the month", or "every 3rd Tuesday".
+
 ## Features
 
 - **Auto-categorization** — every capture is classified by Claude into type (todo / event / note), category, due date, priority, and emoji
@@ -117,6 +126,44 @@ Any Node host works. The server is a single Express file with no database.
 
 Set `ANTHROPIC_API_KEY` as a secret in the host's dashboard — never commit it.
 Also set `ALLOWED_ORIGINS` if you serve the web build from a custom domain.
+
+Config for two hosts ships in the repo. Both build the client and serve it from
+the same origin as the API, so one deploy gives you the browser app *and* the
+endpoint the phone app talks to.
+
+**Render** (no Docker needed) — `render.yaml`:
+1. render.com → **New → Blueprint** → point at this repo
+2. Set `ANTHROPIC_API_KEY` in the dashboard when prompted
+3. Copy the resulting `https://….onrender.com` into the app's Server sheet
+
+**Fly.io** (Docker) — `fly.toml` + `Dockerfile`:
+```bash
+fly launch --no-deploy          # keeps the committed fly.toml
+fly secrets set ANTHROPIC_API_KEY=sk-ant-...
+fly deploy
+```
+
+Env vars the server reads: `PORT` (hosts inject this; falls back to `API_PORT`,
+then 8787), `SERVE_WEB_DIR` (path to the built client — omit to run API-only),
+`ANTHROPIC_API_KEY`, `ALLOWED_ORIGINS`, `MODEL_FAST`, `MODEL_SMART`.
+
+Verify a container locally before deploying:
+```bash
+docker build -t torganize .
+docker run --rm -p 8787:8787 -e ANTHROPIC_API_KEY=sk-ant-... torganize
+TEST_API_URL=http://localhost:8787 npm run test:api
+```
+
+## Tests
+
+```bash
+npm test        # pure logic, no network — filtering, store reducers, recurrence
+npm run test:api    # end-to-end against a running server; makes real AI calls
+```
+
+`npm test` is fast and free. `npm run test:api` needs the server up
+(`npm run dev`) and costs a few cents per run. Point it at any deployment with
+`TEST_API_URL=https://… npm run test:api`.
 
 ## Pointing the app at a server (in-app, no rebuild)
 

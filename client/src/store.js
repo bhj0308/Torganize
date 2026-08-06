@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { storage } from './storage.js'
+import {
+  addItem, updateItem, removeItem,
+  toggleDone, isRecurring, completeRecurring,
+} from './lib.js'
 
 export function useItems() {
   const [items, setItems] = useState([])
@@ -16,13 +20,20 @@ export function useItems() {
     if (loaded.current) storage.save(items)
   }, [items])
 
-  const add = (item) => setItems((prev) => [item, ...prev])
-  const update = (id, patch) =>
-    setItems((prev) => prev.map((i) => (i.id === id ? { ...i, ...patch } : i)))
-  const remove = (id) => setItems((prev) => prev.filter((i) => i.id !== id))
-  const restore = (item) => setItems((prev) => [item, ...prev])
+  const add = (item) => setItems((prev) => addItem(prev, item))
+  const update = (id, patch) => setItems((prev) => updateItem(prev, id, patch))
+  const remove = (id) => setItems((prev) => removeItem(prev, id))
+  const restore = (item) => setItems((prev) => addItem(prev, item))
+  // Completing a recurring item advances it to the next occurrence rather
+  // than closing it, so the series continues.
   const toggle = (id) =>
-    setItems((prev) => prev.map((i) => (i.id === id ? { ...i, done: !i.done, completedAt: !i.done ? new Date().toISOString() : null } : i)))
+    setItems((prev) =>
+      prev.map((i) => {
+        if (i.id !== id) return i
+        const now = new Date().toISOString()
+        return !i.done && isRecurring(i) ? completeRecurring(i, now) : toggleDone(i, now)
+      })
+    )
 
   return { items, add, update, remove, restore, toggle }
 }

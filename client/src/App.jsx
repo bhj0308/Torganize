@@ -4,6 +4,9 @@ import { useItems } from './store.js'
 import { useSpeech } from './speech.js'
 import { haptic, scheduleReminder, cancelReminder } from './native.js'
 import { initApiBase, getApiBase, setApiBase } from './storage.js'
+import {
+  filterItems, isRecurring, describeRecurrence, expandOccurrences, micGesture,
+} from './lib.js'
 
 const uid = () => Math.random().toString(36).slice(2) + Date.now().toString(36)
 
@@ -80,13 +83,15 @@ export default function App() {
     add({
       id, title: value, type: 'todo', category: 'Personal', emoji: '⏳',
       dueDate: null, priority: 'medium', isTrip: false, subtasks: [],
-      done: false, pending: true, createdAt: new Date().toISOString(),
+      recurrence: null, done: false, pending: true,
+      createdAt: new Date().toISOString(),
     })
     try {
       const r = await api.organize(value)
       const patch = {
         title: r.title, type: r.type, category: r.category, emoji: r.emoji,
-        dueDate: r.dueDate, priority: r.priority, isTrip: r.isTrip, pending: false,
+        dueDate: r.dueDate, priority: r.priority, isTrip: r.isTrip,
+        recurrence: r.recurrence || null, pending: false,
       }
       update(id, patch)
       if (r.dueDate) scheduleReminder({ id, ...patch })
@@ -104,7 +109,10 @@ export default function App() {
   const holdStart = useRef(0)
   const wasListening = useRef(false)
 
-  function micDown() {
+  function micDown(e) {
+    // Capture the pointer so pointerup still lands here if the finger slides
+    // off the button mid-hold; without it the mic can be left running.
+    e.currentTarget.setPointerCapture?.(e.pointerId)
     holdStart.current = Date.now()
     wasListening.current = speech.listening
     if (!speech.listening) speech.start()
@@ -112,7 +120,9 @@ export default function App() {
 
   function micUp() {
     const heldMs = Date.now() - holdStart.current
-    if (wasListening.current || heldMs >= 400) speech.stop()
+    if (micGesture({ heldMs, wasListening: wasListening.current }) === 'stop') {
+      speech.stop()
+    }
   }
 
   function handleToggle(id) {
@@ -131,13 +141,7 @@ export default function App() {
     setUndo({ item, timer })
   }
 
-  const filtered = useMemo(() => {
-    if (!query.trim()) return items
-    const q = query.toLowerCase()
-    return items.filter(
-      (i) => i.title.toLowerCase().includes(q) || i.category.toLowerCase().includes(q)
-    )
-  }, [items, query])
+  const filtered = useMemo(() => filterItems(items, query), [items, query])
 
   const open = filtered.filter((i) => !i.done)
   const done = filtered.filter((i) => i.done)
@@ -153,10 +157,25 @@ export default function App() {
     return [...map.entries()]
   }, [filtered])
 
-  const dated = useMemo(
-    () => open.filter((i) => i.dueDate).sort((a, b) => (a.dueDate < b.dueDate ? -1 : 1)),
-    [filtered]
-  )
+  // Recurring items appear once per upcoming occurrence, so the timeline shows
+  // the real shape of the next month rather than a single row.
+  const dated = useMemo(() => {
+    const until = new Date()
+    until.setDate(until.getDate() + 30)
+    const untilISO = until.toISOString().slice(0, 10)
+    const rows = []
+    for (const i of open) {
+      if (!i.dueDate) continue
+      if (isRecurring(i)) {
+        for (const when of expandOccurrences(i, untilISO, 12)) {
+          rows.push({ ...i, dueDate: when, rowKey: `${i.id}@${when}` })
+        }
+      } else {
+        rows.push({ ...i, rowKey: i.id })
+      }
+    }
+    return rows.sort((a, b) => (a.dueDate < b.dueDate ? -1 : 1))
+  }, [filtered])
 
   const selected = items.find((i) => i.id === selectedId)
 
@@ -238,9 +257,12 @@ export default function App() {
             )}
             {dated.length === 0 && <div className="empty"><p>📅</p><p>No dated items yet.</p></div>}
             {dated.map((i) => (
-              <div key={i.id} className="timeline-row" onClick={() => setSelectedId(i.id)}>
+              <div key={i.rowKey} className="timeline-row" onClick={() => setSelectedId(i.id)}>
                 <span className="when">{fmtDate(i.dueDate)}</span>
-                <span className="what">{i.emoji} {i.title}</span>
+                <span className="what">
+                  {i.emoji} {i.title}
+                  {isRecurring(i) && <span className="repeat">↻</span>}
+                </span>
               </div>
             ))}
           </>
@@ -288,7 +310,7 @@ export default function App() {
               className={`mic ${speech.listening ? 'live' : ''}`}
               onPointerDown={micDown}
               onPointerUp={micUp}
-              onPointerLeave={() => speech.listening && wasListening.current === false && micUp()}
+              onPointerCancel={micUp}
               onContextMenu={(e) => e.preventDefault()}
               aria-label="Hold to speak, or tap to toggle"
             >
@@ -393,6 +415,7 @@ function Item({ item, onToggle, onOpen }) {
         <span className="meta">
           {item.type === 'note' && '📝 note'}
           {item.dueDate && <em>{fmtDate(item.dueDate)}</em>}
+          {isRecurring(item) && <span className="repeat">↻ {describeRecurrence(item.recurrence)}</span>}
           {subTotal > 0 && <span className="subcount">☑ {subDone}/{subTotal}</span>}
           {item.priority === 'high' && <b className="hot">!</b>}
           {item.isTrip && '✈️'}
@@ -410,6 +433,7 @@ function DetailSheet({ item, onClose, onDelete, onUpdate }) {
     dueDate: item.dueDate || '',
     category: item.category,
     type: item.type,
+    freq: item.recurrence?.freq || '',
   })
   const plan = item.plan
   const trip = item.tripPlan
@@ -451,6 +475,12 @@ function DetailSheet({ item, onClose, onDelete, onUpdate }) {
       dueDate: draft.dueDate || null,
       category: draft.category,
       type: draft.type,
+      // Preserve interval/weekday when the frequency is unchanged.
+      recurrence: draft.freq
+        ? item.recurrence?.freq === draft.freq
+          ? item.recurrence
+          : { freq: draft.freq, interval: 1, weekdays: [] }
+        : null,
     }
     onUpdate(item.id, patch)
     if (patch.dueDate && patch.dueDate !== item.dueDate) scheduleReminder({ ...item, ...patch })
@@ -468,7 +498,11 @@ function DetailSheet({ item, onClose, onDelete, onUpdate }) {
             <p className="sheet-meta">
               {item.category} · {item.type}
               {item.dueDate ? ` · ${fmtDate(item.dueDate)}` : ''} · {item.priority} priority
+              {isRecurring(item) && ` · ↻ ${describeRecurrence(item.recurrence)}`}
             </p>
+            {isRecurring(item) && item.completions?.length > 0 && (
+              <p className="fine">✓ completed {item.completions.length}× — next on {fmtDate(item.dueDate)}</p>
+            )}
           </>
         ) : (
           <div className="edit-form">
@@ -488,6 +522,18 @@ function DetailSheet({ item, onClose, onDelete, onUpdate }) {
                 <option value="todo">todo</option>
                 <option value="event">event</option>
                 <option value="note">note</option>
+              </select>
+            </div>
+            <div className="edit-row">
+              <select
+                value={draft.freq}
+                onChange={(e) => setDraft({ ...draft, freq: e.target.value })}
+                aria-label="Repeat"
+              >
+                <option value="">↻ no repeat</option>
+                <option value="daily">↻ daily</option>
+                <option value="weekly">↻ weekly</option>
+                <option value="monthly">↻ monthly</option>
               </select>
             </div>
             <div className="actions">
